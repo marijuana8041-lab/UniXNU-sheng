@@ -1,0 +1,48 @@
+workflows:
+  package:
+    name: package
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        UNIXNU_UNIQUE_CHIP_ID: "00000001"
+        UNIXNU_LAB_PASSWORD: "password"
+    scripts:
+      - name: companions
+        script: |
+          git clone https://github.com/UniXNU/UniXNU.git $HOME/UniXNU
+          git -C $HOME/UniXNU checkout 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          git -C $HOME/UniXNU submodule update --init --recursive
+          git clone https://github.com/UniXNU/NativeMetal.git $HOME/NativeMetal
+          git -C $HOME/NativeMetal checkout 2ff51c48d99817a3ae586108388e8a3af4cd219b
+          git clone https://github.com/UniXNU/uefi-sheng.git $HOME/uefi-sheng
+          git -C $HOME/uefi-sheng checkout f8cd5789f33614fabee0901fbb512b050efbaa58
+          git submodule update --init --recursive
+      - name: tools
+        script: |
+          xcodebuild -version
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          mkdir -p $HOME/uefi-toolchain
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do ln -sf $(brew --prefix llvm)/bin/$name $HOME/uefi-toolchain/$name; done
+          ln -sf $(brew --prefix lld)/bin/lld-link $HOME/uefi-toolchain/lld-link
+          echo "CLANG_BIN=$HOME/uefi-toolchain/" >> $CM_ENV
+          echo "NATIVE_METAL_DIR=$HOME/NativeMetal" >> $CM_ENV
+          echo "UNIXNU_NATIVEMETAL_DIR=$HOME/NativeMetal" >> $CM_ENV
+          export PATH="$HOME/.cargo/bin:$(brew --prefix bison)/bin:$PATH"
+          rustup toolchain install stable --profile minimal --component rust-src
+          rustup default stable
+      - name: package
+        script: |
+          export PATH="$HOME/.cargo/bin:$(brew --prefix bison)/bin:$PATH"
+          scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu $HOME/UniXNU --uefi $HOME/uefi-sheng --init-data
+          mkdir -p artifacts
+          cp $HOME/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot/boot*.img artifacts/
+          cp $HOME/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/payload/payload.img artifacts/
+          cp $HOME/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho artifacts/
+          cp $HOME/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/package.manifest.json artifacts/
+          cp $HOME/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr artifacts/ || true
+          ls -la artifacts
+    artifacts:
+      - artifacts/*
