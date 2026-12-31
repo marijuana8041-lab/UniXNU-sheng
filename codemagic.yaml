@@ -37,12 +37,14 @@ workflows:
         script: |
           export PATH="$HOME/.cargo/bin:$(brew --prefix bison)/bin:$PATH"
           scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu $HOME/UniXNU --uefi $HOME/uefi-sheng --init-data
+          set -e
           mkdir -p artifacts
-          cp $HOME/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/boot/boot*.img artifacts/
-          cp $HOME/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/payload/payload.img artifacts/
-          cp $HOME/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho artifacts/
-          cp $HOME/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/package.manifest.json artifacts/
-          cp $HOME/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr artifacts/ || true
+          find $HOME/UniXNU/out . -name 'boot*.img' -o -name 'payload.img' -o -name 'kernel.macho' -o -name 'package.manifest.json' -o -name 'data.dbr' 2>/dev/null | head -50
+          cp $(find $HOME/UniXNU/out . -name 'boot-12gb.img' | head -1) artifacts/
+          cp $(find $HOME/UniXNU/out . -name 'payload.img' | head -1) artifacts/ || true
+          cp $(find $HOME/UniXNU/out . -name 'package.manifest.json' | head -1) artifacts/ || true
+          cp $(find $HOME/UniXNU/out . -name 'data.dbr' | head -1) artifacts/ || true
           ls -la artifacts
+          test -f artifacts/boot-12gb.img
     artifacts:
       - artifacts/*
