@@ -2,6 +2,7 @@
 // Mutually exclusive offline probes: unchanged target keystore loading, or
 // ephemeral notification-only service. Neither supplies keys or unlock state.
 #include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>  // IOLog for SEP verify hook
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSKext.h>
 #include <libkern/c++/OSData.h>
@@ -310,6 +311,159 @@ void native_aks_opened(void) {
 #endif
     aks_publish();
 }
+extern "C" void minimal_sep_aks_audit_kernel(uint32_t aksSelector, int32_t aksRc) __attribute__((weak_import));
+struct MinimalSepAcmBridgeOpsCompat {
+    int32_t (*isReady)(void *ctx);
+    int32_t (*copyPassphrase)(void *ctx, const uint8_t handle[16], uint8_t *outPass, size_t outCap, size_t *outLen);
+    int32_t (*attachVerifiedPassphrase)(void *ctx, const uint8_t handle[16], const uint8_t *pass, size_t passLen);
+};
+extern "C" void minimal_sep_register_acm_bridge_kernel(const MinimalSepAcmBridgeOpsCompat *ops, void *ctx) __attribute__((weak_import));
+struct MinimalSepKeybagStateCompat {
+    int32_t  handle;
+    uint32_t configured;
+    uint32_t unlocked;
+    uint32_t failedCount;
+    uint32_t backoffSec;
+};
+extern "C" int32_t minimal_sep_query_keybag_state_kernel(int32_t handle,
+                                                         MinimalSepKeybagStateCompat *outState) __attribute__((weak_import));
+extern "C" int32_t minimal_sep_verify_aks_password_kernel(int32_t handle,
+                                                          uint32_t aksLockState,
+                                                          uint32_t isAcm,
+                                                          const uint8_t *rawIn,
+                                                          size_t rawLen) __attribute__((weak_import));
+extern "C" int32_t minimal_acm_is_ready_kernel(void) __attribute__((weak_import));
+extern "C" int32_t minimal_acm_copy_passphrase_kernel(const uint8_t handle[16], uint8_t *outPass, size_t outCap, size_t *outLen) __attribute__((weak_import));
+extern "C" int32_t minimal_acm_attach_verified_passphrase_kernel(const uint8_t handle[16], const uint8_t *pass, size_t passLen) __attribute__((weak_import));
+// Bind directly to XNU's _copyin symbol to avoid colliding with the copyin() fortify macro in libkern/copyio.h
+// (same pattern as sheng_xnu_copyin above, but unconditional: SEP verify must work without the keybag file).
+extern "C" int sheng_sep_copyin(uint64_t uaddr, void *kaddr, size_t len) __asm__("_copyin") __attribute__((weak_import));
+
+static int32_t sheng_acm_bridge_is_ready(void *ctx) {
+    (void)ctx;
+    return (&minimal_acm_is_ready_kernel) ? minimal_acm_is_ready_kernel() : 0;
+}
+static int32_t sheng_acm_bridge_copy(void *ctx, const uint8_t handle[16], uint8_t *outPass, size_t outCap, size_t *outLen) {
+    (void)ctx;
+    return (&minimal_acm_copy_passphrase_kernel) ? minimal_acm_copy_passphrase_kernel(handle, outPass, outCap, outLen) : -5;
+}
+static int32_t sheng_acm_bridge_attach(void *ctx, const uint8_t handle[16], const uint8_t *pass, size_t passLen) {
+    (void)ctx;
+    return (&minimal_acm_attach_verified_passphrase_kernel) ? minimal_acm_attach_verified_passphrase_kernel(handle, pass, passLen) : -5;
+}
+static const MinimalSepAcmBridgeOpsCompat kShengAcmBridgeOps = {
+    sheng_acm_bridge_is_ready,
+    sheng_acm_bridge_copy,
+    sheng_acm_bridge_attach
+};
+
+static void sheng_ensure_sep_acm_bridge(void) {
+    static volatile uint32_t registered = 0;
+    if (&minimal_sep_register_acm_bridge_kernel &&
+        __atomic_exchange_n(&registered, 1u, __ATOMIC_ACQ_REL) == 0) {
+        minimal_sep_register_acm_bridge_kernel(&kShengAcmBridgeOps, nullptr);
+    }
+}
+
+void native_aks_query_sep_state(int32_t handle, uint32_t *outFailedCount, uint32_t *outBackoffSec) {
+    if (outFailedCount) *outFailedCount = 0;
+    if (outBackoffSec) *outBackoffSec = 0;
+    unsigned sepMode = 0;
+    if (!PE_parse_boot_argn("sep", &sepMode, sizeof(sepMode)) || sepMode < 3) return;
+    if (!&minimal_sep_query_keybag_state_kernel) return;
+    MinimalSepKeybagStateCompat st{};
+    int32_t rc = minimal_sep_query_keybag_state_kernel(handle, &st);
+    if (rc != 0 || (handle == 0 && st.configured == 0)) {
+        /* macOS device-state queries pass system handle 0 while local user passcode lives in keybag 3. */
+        MinimalSepKeybagStateCompat st3{};
+        if (minimal_sep_query_keybag_state_kernel(3, &st3) == 0 && st3.configured != 0) {
+            st = st3;
+            rc = 0;
+        }
+    }
+    if (rc == 0) {
+        if (outFailedCount) *outFailedCount = st.failedCount;
+        if (outBackoffSec) *outBackoffSec = st.backoffSec;
+    }
+}
+
+int32_t native_aks_verify_password(const uint64_t *scalars, uint32_t scalarCount,
+                                   const void *structIn, size_t structInSize) {
+    unsigned sepMode = 0;
+    PE_parse_boot_argn("sep", &sepMode, sizeof(sepMode));
+
+    const uint64_t s0 = (scalars && scalarCount > 0) ? scalars[0] : 0;
+    const uint64_t s1 = (scalars && scalarCount > 1) ? scalars[1] : 0;
+    const uint64_t s2 = (scalars && scalarCount > 2) ? scalars[2] : 0;
+    const uint64_t s3 = (scalars && scalarCount > 3) ? scalars[3] : 0;
+    const uint64_t s4 = (scalars && scalarCount > 4) ? scalars[4] : 0;
+
+    static volatile uint32_t verifyLogs = 0;
+    const uint32_t logNo = __atomic_add_fetch(&verifyLogs, 1u, __ATOMIC_RELAXED);
+    if (logNo <= 32) {
+        IOLog("SHENG AKS: verify_password sep=%u scIn=%u h=%lld f=0x%llx ptr=0x%llx len=%llu acm=%llu stIn=%zu\n",
+              sepMode, scalarCount, (long long)s0, (unsigned long long)s1,
+              (unsigned long long)s2, (unsigned long long)s3, (unsigned long long)s4, structInSize);
+    }
+
+    if (sepMode < 3) {
+        return (int32_t)kIOReturnUnsupported;
+    }
+
+    sheng_ensure_sep_acm_bridge();
+
+    uint8_t buf[512];
+    size_t len = 0;
+    if (structIn && structInSize > 0) {
+        if (structInSize > sizeof(buf)) return (int32_t)kIOReturnBadArgument;
+        memcpy(buf, structIn, structInSize);
+        len = structInSize;
+    } else if (scalarCount >= 4 && s2 != 0 && s3 > 0) {
+        if (s3 > sizeof(buf)) return (int32_t)kIOReturnBadArgument;
+        if (!&sheng_sep_copyin || sheng_sep_copyin(s2, buf, (size_t)s3) != 0) {
+            volatile uint8_t *vp = buf;
+            for (size_t i = 0; i < sizeof(buf); ++i) vp[i] = 0;
+            return (int32_t)kIOReturnBadArgument;
+        }
+        len = (size_t)s3;
+    }
+
+    int32_t vrc = (&minimal_sep_verify_aks_password_kernel)
+                      ? minimal_sep_verify_aks_password_kernel((int32_t)s0, native_aks_lock_state(),
+                                                               (uint32_t)(s4 != 0),
+                                                               len > 0 ? buf : nullptr, len)
+                      : (int32_t)kIOReturnUnsupported;
+
+    if (logNo <= 32) {
+        static const uint8_t kAcmMagic[8] = { 'U', 'K', 'E', 'A', 'C', 'M', 0x01u, 0x00u };
+        uint32_t pCnt = 0, s0Len = 0, s1Len = 0;
+        unsigned s0Acm = 0, s1Acm = 0, eq = 0;
+        if (len >= 8) {
+            memcpy(&pCnt, buf, 4);
+            memcpy(&s0Len, buf + 4, 4);
+            if (s0Len >= 16u && 8u + (size_t)s0Len <= len) {
+                s0Acm = (memcmp(buf + 8u, kAcmMagic, sizeof(kAcmMagic)) == 0) ? 1u : 0u;
+            }
+            size_t s1Hdr = 8u + (((size_t)s0Len + 3u) & ~(size_t)3u);
+            if (pCnt >= 2u && s0Len <= 256u && s1Hdr + 4u <= len) {
+                memcpy(&s1Len, buf + s1Hdr, 4);
+                if (s1Len >= 16u && s1Hdr + 4u + (size_t)s1Len <= len) {
+                    s1Acm = (memcmp(buf + s1Hdr + 4u, kAcmMagic, sizeof(kAcmMagic)) == 0) ? 1u : 0u;
+                    if (s0Len == s1Len && s0Len == 16u && 8u + 16u <= len) {
+                        eq = (memcmp(buf + 8u, buf + s1Hdr + 4u, 16u) == 0) ? 1u : 0u;
+                    }
+                }
+            }
+        }
+        IOLog("SHENG AKS: verify_password meta cnt=%u s0=%u(acm=%u) s1=%u(acm=%u) eq=%u rc=%d\n",
+              pCnt, s0Len, s0Acm, s1Len, s1Acm, eq, vrc);
+    }
+
+    volatile uint8_t *vp = buf;
+    for (size_t i = 0; i < sizeof(buf); ++i) vp[i] = 0;
+    return vrc;
+}
+
 void native_aks_call(uint32_t selector, int32_t result) {
     __atomic_add_fetch(&native_aks_calls, 1u, __ATOMIC_RELAXED);
     uint32_t count = 0;

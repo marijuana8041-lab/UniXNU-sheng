@@ -551,6 +551,8 @@ extern void sheng_usb_probe(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void sheng_ethernet_probe(void) __attribute__((weak_import));   // macOS builds only (ShengEthernet.cpp)
 extern "C" void sheng_software_aes_probe(void) __attribute__((weak_import));   // macOS builds only (SoftwareAesProbe.cpp)
+extern "C" void minimal_appleacm_probe(void) __attribute__((weak_import));   // macOS builds only (package/acm, acm=3)
+extern "C" void minimal_applesep_probe(void) __attribute__((weak_import));   // macOS builds only (package/sep, sep=3)
 #endif
 extern void sheng_adsp_probe(void);
 extern void sheng_battery_probe(void);
@@ -695,6 +697,12 @@ void native_legacy_display_late_probe(void) {
     if (sheng_software_aes_probe) sheng_software_aes_probe();
 #endif
     native_keystore_probe();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // MinimalAppleACM software AppleCredentialManager (acm=1|2|3); after the keystore
+    // service, as in UniXNU-iceland's late probe. No-op unless acm is set.
+    if (minimal_appleacm_probe) minimal_appleacm_probe();
+    if (minimal_applesep_probe) minimal_applesep_probe();
+#endif
     sheng_cpufreq_probe();
     if (sheng_thermal_probe) sheng_thermal_probe();
     if (sheng_thermal_level_probe) sheng_thermal_level_probe();

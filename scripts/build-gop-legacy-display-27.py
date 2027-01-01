@@ -1209,6 +1209,41 @@ asm.write_text(text)
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT / 'original-bindings.o'])
 run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
 print(f'Board drivers: {len(board_objects)} objects')
+# macOS: MinimalAppleACM (package/acm, staged as kits/sheng/acm), the software
+# AppleCredentialManager gated by acm=3. board.toml's macOS prelink override excludes
+# the stock com.apple.driver.AppleCredentialManager root so this owns the class.
+# build_acm.py (from UniXNU-iceland) expects compile_c(src, dst, extra) and a
+# make_late(objcopy, src, late, filename); sheng's compile_c takes a recipe
+# argument and has no make_late, so wrap both. The extra -Wno flags match the
+# iceland builder's compile_c/compile_cpp, which sheng's stricter set omits.
+if MACOS:
+    sys.path.insert(0, str(KITS / 'acm'))
+    from build_acm import build_acm_objects
+
+    def acm_compile_c(src, dst, extra=()):
+        compile_c(src, dst, extra=('-Wno-unused-but-set-global',
+                                   '-Wno-missing-designated-field-initializers', *extra))
+
+    def acm_compile_cpp(src, dst, extra=()):
+        compile_cpp(src, dst, ('-Wno-unused-but-set-global',
+                               '-Wno-missing-designated-field-initializers', *extra))
+
+    def acm_make_late(objcopy, src_o, late_o, src_filename):
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+             f'--globalize-symbol=__GLOBAL__sub_I_{src_filename}', src_o, late_o])
+
+    input_objects += build_acm_objects(pkg=KITS, out=board_dir,
+                                       objcopy=str(llvm / 'llvm-objcopy'),
+                                       compile_c=acm_compile_c, compile_cpp=acm_compile_cpp,
+                                       make_late=acm_make_late)
+    # MinimalAppleSEP companion (package/sep, sep=3, software-ephemeral backend;
+    # no uke QTEE/RPMB bridge). Same compile wrappers as ACM above.
+    sys.path.insert(0, str(KITS / 'sep'))
+    from build_sep import build_sep_objects
+    input_objects += build_sep_objects(pkg=KITS, out=board_dir,
+                                       objcopy=str(llvm / 'llvm-objcopy'),
+                                       compile_c=acm_compile_c, compile_cpp=acm_compile_cpp,
+                                       make_late=acm_make_late)
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
@@ -1278,6 +1313,14 @@ if MACOS:
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
                 KITS / 'ShengExternalDisplay.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
+    sources += [KITS / 'acm' / name for name in ('MinimalAppleACM.cpp', 'MinimalAppleACM.h',
+                                                 'MinimalAppleACMAbi.h', 'MinimalAppleACMProbe.cpp',
+                                                 'MinimalAppleACMRegistry.c', 'MinimalAppleACMRegistry.h',
+                                                 'ShengAcmHooks.cpp', 'build_acm.py')]
+    sources += [KITS / 'sep' / name for name in ('MinimalAppleSEP.cpp', 'MinimalAppleSEP.h',
+                                                 'MinimalAppleSEPAbi.h', 'MinimalAppleSEPBackend.h',
+                                                 'MinimalAppleSEPProbe.cpp', 'MinimalAppleSEPRegistry.c',
+                                                 'MinimalAppleSEPRegistry.h', 'build_sep.py')]
     if HAS_ALS_HID:
         sources += [KITS / 'ShengAlsHidCore.h', KITS / 'ShengAlsHidService.cpp', ALS_HID_ABI_PATH]
 if keyboard_firmware is not None:

@@ -3,3 +3,14 @@ kind = "soc"
 name = "sm8550"
 git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
 commit = "e595ea04228e89752c1081a75bdcdbc513c473d9"
+
+[[source]]
+name = "AppleKeyStoreState"
+kind = "driver"
+# Board-vendored copy: UniXNU/AppleKeyStoreState@25b0619f + uke SEP glue
+# (3 hunks in NativeKeyStoreEvents.cpp, see drivers/AppleKeyStoreState/VENDORED.md).
+# local wins over the catalog pin (first-wins feeds resolution); CI must
+# materialise this copy, not the catalog revision.
+local = "drivers/AppleKeyStoreState"
+git = "https://github.com/UniXNU/AppleKeyStoreState.git"
+commit = "25b0619fcd700be9e3d0289c7a6b7404a6f69df5"

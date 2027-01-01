@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host ASan/UBSan verification for AksDiagExport.h, KeyStoreProbe telemetry/policy, and board.toml aks-sls."""
+"""Host ASan/UBSan verification for AksDiagExport.h, KeyStoreProbe telemetry/policy, and board.toml aks/acm args."""
 import subprocess
 import tempfile
 import tomllib
@@ -10,15 +10,24 @@ PACKAGE = ROOT / 'package'
 
 
 def main() -> None:
-    # Verify A1 invariant in board.toml: device-level aks-sls=3 stays intact on both base and macOS 27.3 override,
-    # and kernel_args remains within the 1000-byte bootloader limit.
+    # Verify board.toml invariants: base (iPadOS) keeps aks-sls=3; the macOS 27.3 override
+    # keeps aks=1 + aks-data-identity=1 + aks-keybag=0, adds acm=3 (MinimalAppleACM), and
+    # does not restore aks-sls. kernel_args remains within the 1000-byte bootloader limit.
     board = tomllib.loads((ROOT / 'board.toml').read_text())
     base_tokens = board['payload']['kernel_args']
-    macos_tokens = board['os_overrides']['macos-27.3-26C5035r']['payload']['kernel_args']
+    macos_override = board['os_overrides']['macos-27.3-26C5035r']
+    macos_tokens = macos_override['payload']['kernel_args']
     macos_joined = ' '.join(macos_tokens)
     assert 'aks=1' in base_tokens and 'aks-sls=3' in base_tokens, base_tokens
-    assert 'aks=1' in macos_tokens and 'aks-sls=3' in macos_tokens, macos_tokens
-    assert 'acm_fastsim' not in macos_joined, macos_joined
+    assert 'aks=1' in macos_tokens and 'aks-data-identity=1' in macos_tokens, macos_tokens
+    assert 'aks-keybag=0' in macos_tokens and 'acm=3' in macos_tokens, macos_tokens
+    assert 'sep=3' in macos_tokens and 'acm_fastsim=0' in macos_tokens, macos_tokens
+    assert not any(token.startswith('aks-sls') for token in macos_tokens), macos_tokens
+    assert 'acm_fastsim=1' not in macos_joined, macos_joined
+    # The stock AppleCredentialManager root must stay excluded on macOS so the
+    # vendored MinimalAppleACM owns the class (no OSMetaClass clash).
+    prelink_extra = macos_override['kernel']['prelink']['extra_args']
+    assert prelink_extra == ['--root', '!com.apple.driver.AppleCredentialManager'], prelink_extra
     assert len(macos_joined.encode('utf-8')) <= 1000, len(macos_joined.encode('utf-8'))
 
     with tempfile.TemporaryDirectory(prefix='sheng-aks-diag-') as tmp_s:
@@ -400,7 +409,7 @@ int main() {{
             )
             subprocess.run([str(ov_bin)], check=True, timeout=15)
 
-    print('PASS: AksDiagExport.h formatting/truncation bounds, KeyStoreProbe telemetry/ring/boot-arg policy, and board.toml aks-sls invariants')
+    print('PASS: AksDiagExport.h formatting/truncation bounds, KeyStoreProbe telemetry/ring/boot-arg policy, and board.toml aks/acm invariants')
 
 
 if __name__ == '__main__':
